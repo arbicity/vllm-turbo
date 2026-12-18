@@ -248,6 +248,23 @@ class KVCacheSpec:
             return kernel_block_size // self.tokens_per_state
         return 1
 
+    @property
+    def aggregated_layer_count(self) -> int:
+        """How many model layers one page of this spec already covers.
+
+        Default 1: a page holds one layer's tokens, so a group of N layers
+        needs N pages per block.
+
+        A spec may instead FUSE several layers into one shared page: the
+        layers occupy disjoint byte ranges of the same page, and
+        `page_size_bytes` is the SUM of their per-layer pages (the tkv
+        composite spec for per-layer KV bit widths). Such a spec returns the
+        number of layers fused, and its group of N layers then needs
+        N / aggregated_layer_count pages per block, every fused layer viewing
+        the same bytes. Charging the summed page once per layer would cut the
+        usable KV capacity by this factor.
+        """
+        return 1
     def copy_with_new_block_size(self, block_size: int) -> Self:
         """Create a new KVCacheSpec from self but replacing the block size."""
         return replace(self, block_size=block_size)
@@ -647,6 +664,9 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Blocks of the pool backing these layers, when it is not the main pool
+    # (KVCacheConfig.mamba_pool_num_blocks). None: the main pool.
+    num_blocks: int | None = None
 
 
 class KVCacheGroupRole(StrEnum):
@@ -742,7 +762,26 @@ class KVCacheGroup:
     @property
     def page_size_bytes(self) -> int:
         """Bytes one block of the group occupies across all its layers."""
-        return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
+        if all(
+            spec.aggregated_layer_count <= 1 for spec in self.kv_cache_specs.values()
+        ):
+            return sum(spec.page_size_bytes for spec in self.kv_cache_specs.values())
+        counts: dict[KVCacheSpec, int] = {}
+        for spec in self.kv_cache_specs.values():
+            counts[spec] = counts.get(spec, 0) + 1
+        total = 0
+        for spec, count in counts.items():
+            agg = spec.aggregated_layer_count
+            if agg > 1:
+                assert count % agg == 0, (
+                    f"group of {count} layers is not divisible by its spec's "
+                    f"aggregated_layer_count={agg}; the fused page would not tile "
+                    "the group"
+                )
+                total += (count // agg) * spec.page_size_bytes
+            else:
+                total += count * spec.page_size_bytes
+        return total
 
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
@@ -872,6 +911,35 @@ class KVCacheConfig:
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
 
+    mamba_pool_num_blocks: int | None = None
+    """Blocks of the separate pool the O(1) state groups (Mamba/GDN) draw
+    from. None: every group shares the main pool of `num_blocks` blocks.
+
+    A hybrid model's recurrent layers need a fixed number of blocks per
+    running request, never one per token. Sharing the attention pool sizes
+    their tensors for `num_blocks` blocks and unifies their page with the
+    attention page, which spends most of the KV budget on state no request
+    can use. A separate pool sized for `max_num_seqs` leaves the rest to
+    attention."""
+
+    mamba_pool_offset: int | None = None
+    """Byte offset of the separate pool's region in the backing allocation;
+    every view at or above it belongs to that pool."""
+
+    def uses_mamba_pool(self, group_id: int) -> bool:
+        """Whether cache group `group_id` draws from the separate pool."""
+        return self.mamba_pool_num_blocks is not None and any(
+            isinstance(spec, MambaSpec)
+            for spec in self.kv_cache_groups[group_id].distinct_specs
+        )
+
+    def group_num_blocks(self, group_id: int) -> int:
+        """Blocks of the pool cache group `group_id` draws from."""
+        if self.uses_mamba_pool(group_id):
+            assert self.mamba_pool_num_blocks is not None
+            return self.mamba_pool_num_blocks
+        return self.num_blocks
+
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 
@@ -946,6 +1014,8 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
+        if tensor.num_blocks is not None:
+            return tensor.num_blocks
         if not tensor.host_resident:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None

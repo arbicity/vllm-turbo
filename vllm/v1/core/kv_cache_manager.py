@@ -189,6 +189,8 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+        # The O(1) state groups' pool, when they have their own; None otherwise.
+        self.mamba_block_pool = self.coordinator.mamba_block_pool
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -242,7 +244,7 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        return self.block_pool.get_usage()
+        return max(pool.get_usage() for pool in self.coordinator.block_pools)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -581,7 +583,7 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            needed = self.coordinator.get_num_blocks_to_allocate_per_pool(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -592,7 +594,17 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
             )
-            required_blocks = num_blocks_to_allocate + watermark_blocks
+            mamba_needed = (
+                needed.pop(self.mamba_block_pool, 0)
+                if self.mamba_block_pool is not None
+                else 0
+            )
+            if (
+                self.mamba_block_pool is not None
+                and mamba_needed > self.mamba_block_pool.get_num_free_blocks()
+            ):
+                return None
+            required_blocks = sum(needed.values()) + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
@@ -619,7 +631,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        needed = self.coordinator.get_num_blocks_to_allocate_per_pool(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -633,8 +645,18 @@ class KVCacheManager:
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
+        mamba_needed = (
+            needed.pop(self.mamba_block_pool, 0)
+            if self.mamba_block_pool is not None
+            else 0
+        )
+        if (
+            self.mamba_block_pool is not None
+            and mamba_needed > self.mamba_block_pool.get_num_free_blocks()
+        ):
+            return None
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = num_blocks_to_allocate + watermark_blocks
+        required_blocks = sum(needed.values()) + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
@@ -768,7 +790,11 @@ class KVCacheManager:
             A list of KV cache events.
 
         """
-        events = self.block_pool.take_events()
+        events = [
+            event
+            for pool in self.coordinator.block_pools
+            for event in pool.take_events()
+        ]
         for event in events:
             if not isinstance(event, BlockStored):
                 continue
@@ -920,17 +946,21 @@ class KVCacheManager:
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
         for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
+            # A manager copies within its own pool. Shift state-pool IDs past
+            # the main pool so the worker can select the matching tensors.
+            offset = (
+                self.kv_cache_config.num_blocks
+                if mgr.block_pool is self.mamba_block_pool
+                else 0
             )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+            for source, dest in mgr.take_pending_cow_copies():
+                copies.append(
+                    KVCacheBlockCopy(source.block_id + offset, dest.block_id + offset)
+                )
+                retained_blocks.extend((source, dest))
         return copies, retained_blocks
 
     def get_state_checkpoint_tokens(self, num_tokens: int) -> int:

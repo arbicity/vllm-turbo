@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv, round_down
@@ -115,13 +116,28 @@ class KVCacheCoordinator(ABC):
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
+        # The O(1) state groups' own pool (KVCacheConfig.mamba_pool_num_blocks).
+        self.mamba_block_pool: BlockPool | None = None
+        if kv_cache_config.mamba_pool_num_blocks is not None:
+            self.mamba_block_pool = BlockPool(
+                num_gpu_blocks=kv_cache_config.mamba_pool_num_blocks,
+                enable_caching=enable_caching,
+                hash_block_size=hash_block_size,
+                enable_kv_cache_events=enable_kv_cache_events,
+                metrics_collector=metrics_collector,
+            )
+        self.block_pools: tuple[BlockPool, ...] = tuple(
+            pool for pool in (self.block_pool, self.mamba_block_pool) if pool
+        )
 
         self.single_type_managers = tuple(
             create_single_type_manager(
                 kv_cache_group,
                 max_in_flight_tokens=max_in_flight_tokens,
                 max_model_len=max_model_len,
-                block_pool=self.block_pool,
+                block_pool=self.mamba_block_pool
+                if kv_cache_config.uses_mamba_pool(i)
+                else self.block_pool,
                 enable_caching=enable_caching,
                 kv_cache_group_id=i,
                 dcp_world_size=dcp_world_size,
@@ -185,14 +201,43 @@ class KVCacheCoordinator(ABC):
             The number of blocks to allocate.
 
         """
-        num_blocks_to_allocate = 0
+        return sum(
+            self.get_num_blocks_to_allocate_per_pool(
+                request_id,
+                num_tokens,
+                new_computed_blocks,
+                num_encoder_tokens,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
+                prefill_end=prefill_end,
+            ).values()
+        )
+
+    def get_num_blocks_to_allocate_per_pool(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> dict[BlockPool, int]:
+        """``get_num_blocks_to_allocate`` broken down by the pool each group
+        draws from, so each pool is checked against its own free blocks."""
+        # Keyed by the manager's own pool: a HiSparse manager wraps its pool.
+        needed: defaultdict[BlockPool, int] = defaultdict(int)
         if self.retention_interval != 0:
             prefill_end = 0
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                needed[manager.block_pool] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -207,9 +252,9 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
-                        num_blocks_to_allocate += reservation
+                        needed[manager.block_pool] += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                needed[manager.block_pool] += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -219,7 +264,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-        return num_blocks_to_allocate
+        return dict(needed)
 
     def allocate_new_computed_blocks(
         self,

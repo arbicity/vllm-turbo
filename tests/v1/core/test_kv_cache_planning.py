@@ -1884,27 +1884,44 @@ def test_auto_fit_max_model_len():
     assert vllm_config.model_config.max_model_len > 0
 
 
-def test_auto_fit_max_model_len_with_hybrid():
+def test_auto_fit_max_model_len_with_hybrid(monkeypatch):
     """Test that auto-fit works with hybrid KV cache specs."""
     # Create config with original_max_model_len=-1 to trigger auto-fit
     model_config = ModelConfig(max_model_len=8192)
     # Simulate the user passing -1 by setting original_max_model_len
     model_config.original_max_model_len = -1
-    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(enable_extensible_kv_cache=False),
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     # Without prefix caching a Mamba layer holds 1 + gamma blocks.
     vllm_config.cache_config.enable_prefix_caching = False
 
-    mem_per_block_per_layer = 16 * 2 * 64 * 4 * 2  # 16KB per block per layer
+    monkeypatch.setenv("VLLM_SAMPLER_RESERVE_MIB", "1")
     gamma = 2
     kv_cache_specs = {
         "layer_1": new_mamba_layer(num_speculative_blocks=gamma),
         "layer_2": new_kv_cache_layer(),
     }
 
-    # One extra block on top of what a 1024-token request needs: the pool
-    # reserves one block as the null block.
-    available_memory = mem_per_block_per_layer * (1024 // 16 + 1 + gamma + 1)
+    # State pages are reserved per running request, independently of the
+    # attention pool whose usable token capacity drives auto-fit.
+    mamba_lc = kv_cache_specs["layer_1"]
+    mamba_blocks_per_req = MambaManager.max_allocated_blocks_per_request(
+        mamba_lc.manager_config,
+        mamba_lc.spec.block_size,
+        mamba_lc.spec.dcp_sharded,
+        vllm_config,
+    )
+    mamba_bytes = (
+        vllm_config.scheduler_config.max_num_seqs * mamba_blocks_per_req + 1
+    ) * mamba_lc.spec.page_size_bytes
+    available_memory = (
+        kv_cache_specs["layer_2"].spec.page_size_bytes * (1024 // 16 + 1)
+        + mamba_bytes
+        + 1024**2
+    )
     _kv_cache_configs = get_kv_cache_configs(
         vllm_config, [kv_cache_specs], [available_memory]
     )
@@ -2546,7 +2563,9 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     )
     model_config = ModelConfig(max_model_len=spec.block_size * 16)
     model_config.original_max_model_len = -1
-    vllm_config = VllmConfig(model_config=model_config)
+    vllm_config = VllmConfig(
+        model_config=model_config, cache_config=CacheConfig(gpu_memory_utilization=0.9)
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = kv_cache_planning.get_kv_cache_config_from_groups(
