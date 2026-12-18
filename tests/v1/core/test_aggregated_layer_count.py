@@ -24,7 +24,12 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from tests.v1.core.utils import get_kv_cache_configs
+from tests.v1.core.utils import (
+    full_layer,
+    get_kv_cache_configs,
+    mamba_layer,
+    uniform_spec,
+)
 from vllm.config import (
     DeviceConfig,
     ModelConfig,
@@ -32,7 +37,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheSpec,
     MambaSpec,
 )
@@ -56,7 +61,7 @@ assert sum(MIXED_SLOT_BYTES) == sum(UNIFORM_SLOT_BYTES) == 3264
 
 
 @dataclass(frozen=True, kw_only=True)
-class FusedAttentionSpec(FullAttentionSpec):
+class FusedAttentionSpec(AttentionSpec):
     """Full attention over layers packed into one shared page.
 
     `layer_slot_bytes` is the real per-layer byte-slice map: layer i owns
@@ -102,15 +107,14 @@ def _make_specs(slot_bytes_per_layer, with_mamba):
         block_size=BLOCK_SIZE,
         shapes=((3, 8192), (32, 128, 128)),
         dtypes=(torch.bfloat16, torch.bfloat16),
-        mamba_cache_mode="none",
     )
     specs = {}
     for i in range(NUM_LAYERS):
         is_attn = (i + 1) % ATTN_INTERVAL == 0
         if is_attn:
-            specs[f"layer_{i}"] = attn_spec
+            specs[f"layer_{i}"] = full_layer(attn_spec)
         elif with_mamba:
-            specs[f"layer_{i}"] = mamba_spec
+            specs[f"layer_{i}"] = mamba_layer(mamba_spec, num_speculative_blocks=0)
     return specs, attn_spec
 
 
@@ -140,20 +144,22 @@ def _plan(slot_bytes_per_layer, with_mamba, available_memory, layout="LBNHC"):
     config = get_kv_cache_configs(_config(layout=layout), [specs], [available_memory])[
         0
     ]
-    attn_layers = {n for n, s in specs.items() if isinstance(s, FusedAttentionSpec)}
+    attn_layers = {
+        n for n, lc in specs.items() if isinstance(lc.spec, FusedAttentionSpec)
+    }
     attn_tensors = [
         t for t in config.kv_cache_tensors if attn_layers.intersection(t.layers)
     ]
     attn_group = next(
         g for g in config.kv_cache_groups if attn_layers.issuperset(g.layer_names)
     )
-    return config, attn_group.kv_cache_spec, attn_tensors
+    return config, uniform_spec(attn_group), attn_tensors
 
 
 def test_default_specs_declare_no_fusing():
     """Unfused specs keep one page per layer — the default must not move."""
     assert (
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=BLOCK_SIZE,
             num_kv_heads=NUM_KV_HEADS,
             head_size=HEAD_SIZE,

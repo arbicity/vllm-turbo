@@ -15,7 +15,12 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from tests.v1.core.utils import get_kv_cache_configs
+from tests.v1.core.utils import (
+    full_layer,
+    get_kv_cache_configs,
+    mamba_layer,
+    new_kv_cache_group,
+)
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -24,6 +29,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
@@ -32,9 +38,8 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
 )
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -54,7 +59,7 @@ def _fixed_sampler_reserve(monkeypatch):
 
 
 def _attention_spec():
-    return FullAttentionSpec(
+    return AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=2, head_size=256, dtype=torch.bfloat16
     )
 
@@ -65,14 +70,15 @@ def _mamba_spec():
         block_size=BLOCK_SIZE,
         shapes=((3, 8192), (16, 128, 128)),
         dtypes=(torch.bfloat16, torch.bfloat16),
-        mamba_cache_mode="none",
     )
 
 
 def _specs(attention_spec=None):
     attention_spec = attention_spec or _attention_spec()
     return {
-        f"layer_{i}": attention_spec if (i + 1) % 4 == 0 else _mamba_spec()
+        f"layer_{i}": full_layer(attention_spec)
+        if (i + 1) % 4 == 0
+        else mamba_layer(_mamba_spec(), num_speculative_blocks=0)
         for i in range(NUM_LAYERS)
     }
 
@@ -92,7 +98,6 @@ def _config(max_model_len=4096):
         ),
     )
     config.cache_config.kv_cache_layout = "LBNHC"
-    config.cache_config.mamba_cache_mode = "none"
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     return config
 
@@ -105,7 +110,10 @@ def _mamba_groups(config):
     return [
         g
         for g in range(len(config.kv_cache_groups))
-        if isinstance(config.kv_cache_groups[g].kv_cache_spec, MambaSpec)
+        if any(
+            isinstance(spec, MambaSpec)
+            for spec in config.kv_cache_groups[g].distinct_specs
+        )
     ]
 
 
@@ -124,24 +132,12 @@ def test_state_groups_get_a_pool_sized_for_running_requests():
     )
 
 
-def test_split_pool_buys_the_attention_capacity_the_shared_pool_wasted():
+def test_split_pool_buys_the_attention_capacity_the_shared_pool_wasted(monkeypatch):
     split = _plan(_specs())
-    shared_config = _config()
-    shared_config.cache_config.mamba_cache_mode = "all"
-    shared_specs = {
-        k: (
-            MambaSpec(
-                block_size=v.block_size,
-                shapes=v.shapes,
-                dtypes=v.dtypes,
-                mamba_cache_mode="all",
-            )
-            if isinstance(v, MambaSpec)
-            else v
-        )
-        for k, v in _specs().items()
-    }
-    shared = _plan(shared_specs, vllm_config=shared_config)
+    monkeypatch.setattr(
+        kv_cache_planning, "_mamba_pool_eligible", lambda *a, **kw: False
+    )
+    shared = _plan(_specs())
 
     assert shared.mamba_pool_num_blocks is None
     # Same bytes; 16.9x the attention blocks here with bf16 attention (more
@@ -155,9 +151,9 @@ def test_pools_never_alias_and_fit_the_allocation():
     main_end = 0
     for t in config.kv_cache_tensors:
         spec = next(
-            g.kv_cache_spec
+            g.kv_cache_specs[t.layers[0]]
             for g in config.kv_cache_groups
-            if t.layers[0] in g.layer_names
+            if t.layers[0] in g.kv_cache_specs
         )
         blocks = config.num_blocks_of(t)
         end = (
@@ -182,7 +178,7 @@ def test_pools_never_alias_and_fit_the_allocation():
         "kv_transfer_config",
         "decode_context_parallel_size",
         "pipeline_parallel_size",
-        "mamba_cache_mode_all",
+        "enable_extensible_kv_cache",
     ],
 )
 def test_shared_pool_kept_where_ids_cross_groups(feature):
@@ -191,14 +187,14 @@ def test_shared_pool_kept_where_ids_cross_groups(feature):
     from vllm.v1.core.kv_cache_planning import _mamba_pool_eligible
 
     vllm_config = _config()
-    specs = list(_specs().values())
+    specs = [lc.spec for lc in _specs().values()]
     assert _mamba_pool_eligible(vllm_config, specs)
     if feature == "kv_transfer_config":
         object.__setattr__(vllm_config, "kv_transfer_config", object())
     elif feature in {"decode_context_parallel_size", "pipeline_parallel_size"}:
         object.__setattr__(vllm_config.parallel_config, feature, 2)
     else:
-        vllm_config.cache_config.mamba_cache_mode = "all"
+        vllm_config.cache_config.enable_extensible_kv_cache = True
     assert not _mamba_pool_eligible(vllm_config, specs)
 
 
@@ -206,11 +202,11 @@ def test_shared_pool_kept_where_ids_cross_groups(feature):
 
 
 def _manager_config(num_blocks=64, mamba_blocks=5):
-    attention = FullAttentionSpec(
+    attention = AttentionSpec(
         block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
-    # "none" mode: the state block spans the whole sequence (upstream sets
-    # mamba_block_size = max_model_len), one block per request per group.
+    # Without prefix caching: the state block spans the whole sequence (upstream
+    # sets mamba_block_size = max_model_len), one block per request per group.
     mamba = MambaSpec(
         block_size=MAX_MODEL_LEN, shapes=((1, 1),), dtypes=(torch.float32,)
     )
@@ -218,9 +214,9 @@ def _manager_config(num_blocks=64, mamba_blocks=5):
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attn"], attention),
-            KVCacheGroupSpec(["gdn_a"], mamba),
-            KVCacheGroupSpec(["gdn_b"], mamba),
+            new_kv_cache_group(["attn"], attention),
+            new_kv_cache_group(["gdn_a"], mamba),
+            new_kv_cache_group(["gdn_b"], mamba),
         ],
         mamba_pool_num_blocks=mamba_blocks,
         mamba_pool_offset=0,
@@ -356,7 +352,7 @@ def test_block_copies_reach_only_their_own_pool(monkeypatch):
 
 
 @dataclass(frozen=True, kw_only=True)
-class _FusedAttentionSpec(FullAttentionSpec):
+class _FusedAttentionSpec(AttentionSpec):
     """Six attention layers packed into one shared page (smart-mix)."""
 
     layer_slot_bytes: tuple[int, ...] = (544, 544, 544, 480, 544, 608)
