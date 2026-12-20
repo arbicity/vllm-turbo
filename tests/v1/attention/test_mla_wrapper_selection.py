@@ -33,13 +33,13 @@ class PlainBackend(AttentionBackend):
 
 @pytest.fixture
 def registered():
-    """Register the stand-ins as CUSTOM/TURBO_ATTN and clean up after."""
+    """Register the stand-in under CUSTOM and clean up after."""
     register_backend(
-        AttentionBackendEnum.TURBO_ATTN,
+        AttentionBackendEnum.CUSTOM,
         f"{WrapperBackend.__module__}.{WrapperBackend.__qualname__}",
     )
     yield
-    AttentionBackendEnum.TURBO_ATTN.clear_override()
+    AttentionBackendEnum.CUSTOM.clear_override()
 
 
 def test_wrapper_resolved_from_dtype_without_explicit_backend(registered):
@@ -61,14 +61,14 @@ def test_no_plugin_registered_leaves_mla_selection_unchanged():
 
 def test_non_wrapping_backend_is_not_treated_as_a_wrapper():
     register_backend(
-        AttentionBackendEnum.TURBO_ATTN,
+        AttentionBackendEnum.CUSTOM,
         f"{PlainBackend.__module__}.{PlainBackend.__qualname__}",
     )
     try:
-        assert _mla_wrapper_cls(AttentionBackendEnum.TURBO_ATTN) is None
+        assert _mla_wrapper_cls(AttentionBackendEnum.CUSTOM) is None
         assert _mla_wrapper_for_dtype("plugin_kv") is None
     finally:
-        AttentionBackendEnum.TURBO_ATTN.clear_override()
+        AttentionBackendEnum.CUSTOM.clear_override()
 
 
 def test_stock_backend_is_not_a_wrapper():
