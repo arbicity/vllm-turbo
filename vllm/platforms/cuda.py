@@ -177,13 +177,15 @@ def _get_backend_priorities(
                 AttentionBackendEnum.FLEX_ATTENTION,
                 AttentionBackendEnum.TURBOQUANT,
             ]
-        # The turbo-attn plugin registers TURBO_ATTN for --kv-cache-dtype tkv.
+        # The turbo-attn plugin dynamically registers TURBO_ATTN for
+        # --kv-cache-dtype tkv via register_backend("TURBO_ATTN", ...).
         # Only a candidate once that plugin has registered it; it self-rejects
         # via validate_configuration for every other kv-cache dtype. With the
         # plugin absent the list is unchanged, so selection is identical for
         # all other users.
-        if AttentionBackendEnum.TURBO_ATTN.is_overridden():
-            backends.append(AttentionBackendEnum.TURBO_ATTN)
+        turbo_attn = getattr(AttentionBackendEnum, "TURBO_ATTN", None)
+        if turbo_attn is not None:
+            backends.append(turbo_attn)
         return backends
 
 

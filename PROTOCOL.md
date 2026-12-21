@@ -9,10 +9,10 @@ The seam is **strictly additive** and **default-preserving**: every hook has
 a default that reproduces upstream behaviour, and nothing activates unless a
 plugin registers a backend or a KV-cache dtype. The reference consumer is the
 Turbo Attention plugin (`tkv`, `--kv-cache-dtype tkv`); the seam itself holds
-no TKV-specific knowledge beyond the `TURBO_ATTN` enum slot and the
-`_tq_layer_idx` injection.
+no TKV-specific knowledge beyond checking for a dynamically registered
+`TURBO_ATTN` candidate in `platforms/cuda.py`.
 
-Base: upstream **v0.34.0**.
+Base: upstream **v0.35.0**.
 
 ---
 
@@ -20,7 +20,8 @@ Base: upstream **v0.34.0**.
 
 | Need | Upstream extension point |
 | --- | --- |
-| Register the backend class | `register_backend(AttentionBackendEnum.TURBO_ATTN, ...)` |
+| Register custom KV-cache dtypes (`tkv`, `tkv-bypass`, `tkv-bf16`) | `@register_kv_cache_dtype(name)` + `KVCacheDTypeHandler` (`vllm/config/cache.py`) |
+| Register a new backend enum member & class | `register_backend("TURBO_ATTN", "tkv.integrations.vllm.backend_class.TkvAttentionBackend")` (`vllm/v1/attention/backends/registry.py`) |
 | Load the plugin in every process | `vllm.general_plugins` entry point |
 | Pack the KV page (one head slot of the codec's slot bytes) | `AttentionBackend.customize_spec`, applied by the model runner to every layer's spec and by the hybrid block-size alignment |
 | Page geometry the allocator reads | `AttentionSpec.num_heads` / `state_content_size_bytes` (`[B, H, N, C]` views, vllm#51718) |
@@ -29,28 +30,15 @@ Base: upstream **v0.34.0**.
 
 ## The hooks this fork adds
 
-### Plugin KV-cache dtypes — `vllm/config/cache.py`
+### CUDA candidate registration — `vllm/platforms/cuda.py`
 
-`register_cache_dtype(name, torch_dtype)`, `validate_cache_dtype`,
-`cache_dtype_choices`, `is_plugin_cache_dtype`. Upstream accepts
-`CacheDType | str` and validates the name at runtime. The fork also
-recognizes dtypes registered by Turbo plugins and selects its backend for
-those dtypes when the user leaves the attention backend unset.
-
-Consumers: `--kv-cache-dtype` choices/type (`engine/arg_utils.py`) and the
-dtype assertion in `get_attn_backend` (`v1/attention/selector.py`).
-
-### The `TURBO_ATTN` backend slot
-
-- `AttentionBackendEnum.TURBO_ATTN = None` (`v1/attention/backends/registry.py`),
-  filled by the plugin's `register_backend`; `CUSTOM` stays free.
-- `--attention-backend turbo-attn` parses (`config/attention.py` maps `-` to `_`).
-- A plugin-registered `--kv-cache-dtype` with no `--attention-backend`
-  auto-selects `TURBO_ATTN` (`engine/arg_utils.py`), because the worker's
-  load-time hooks dispatch before the attention groups exist.
-- `TURBO_ATTN` is a CUDA candidate once registered (`platforms/cuda.py`), so
-  auto-selection paths that do not go through `EngineArgs` (e.g. a draft
-  model's own selection) find it; it self-rejects every other dtype.
+When a plugin dynamically registers `TURBO_ATTN` via
+`register_backend("TURBO_ATTN", ...)`, `platforms/cuda.py` appends it to the
+CUDA attention candidate list. It self-rejects every other KV-cache dtype via
+`validate_configuration`; with the plugin absent the candidate list is
+unchanged. Fixed-allocation KV sizing is also selected automatically in
+`vllm/config/vllm.py` whenever `get_kv_cache_dtype_handler(cache_dtype)` is
+present.
 
 ### Lifecycle hooks — `vllm/v1/attention/backend.py`, `vllm/v1/worker/gpu_worker.py`
 
@@ -84,12 +72,6 @@ packs its page through `customize_spec`.
 **prefill** uses to gather (and dequantize) cached latents; the default is
 `ops.gather_and_maybe_dequant_cache` itself. A wrapper impl returns its own
 op with the same signature to read a packed format.
-
-### Per-layer index — `vllm/model_executor/layers/attention/attention.py`
-
-For `kv_cache_dtype == "tkv"`, `Attention.__init__` passes the layer ordinal
-from the prefix as `_tq_layer_idx` so the impl resolves its per-layer bit
-widths before the slot layout is frozen.
 
 ### Fused pages — `vllm/v1/kv_cache_interface.py`, `vllm/v1/core/kv_cache_planning.py`
 
@@ -145,11 +127,10 @@ connector, no context parallelism, no hidden-state layers):
    top. Check each hunk against the table above: when upstream adds an
    extension point that covers a hook, move the capability into the plugin
    and drop the hook.
-3. `pytest tests/v1/core/test_kv_seam_invariants.py
+3. `pytest tests/config/test_kv_cache_dtype.py
    tests/v1/core/test_aggregated_layer_count.py tests/v1/core/test_mamba_pool.py
    tests/v1/attention/test_mla_wrapper_selection.py
-   tests/v1/worker/test_gpu_worker.py -k hook
-   tests/engine/test_arg_utils.py -k plugin_kv_cache_dtype` (CPU).
+   tests/v1/worker/test_gpu_worker.py -k hook` (CPU).
 4. Bump the engine image base and COPY list in turbo-attn (`docker/Dockerfile`,
    `docker/PATCHES.md`; `scripts/ci/overlay_drift_guard.sh` checks the list),
    then let its engine-image pipeline build and GPU-validate the image.
